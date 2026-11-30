@@ -793,6 +793,13 @@ func (w *worker) makeEnv(parent *types.Block, header *types.Header, coinbase com
 	}
 	state.StartPrefetcher("miner")
 
+	// Read the priority transactors once, at the start of the block, as block
+	// processing does. From here on only core.ApplyTransaction updates them,
+	// after a transaction sent to their contract. commitTransactions can run
+	// several times on one block (one batch per group of transactions), and it
+	// mustn't read them again or the miner can disagree with the validators.
+	state.SetPriorityTransactors(w.chain.GetPriorityTransactorsForState(header, state))
+
 	// Note the passed coinbase may be different with header.Coinbase.
 	env := &environment{
 		signer:    types.MakeSigner(w.chainConfig, header.Number),
@@ -875,7 +882,6 @@ func (w *worker) commitTransactions(env *environment, txs *types.TransactionsByP
 	}
 	var coalescedLogs []*types.Log
 
-	env.state.SetPriorityTransactors(w.chain.GetPriorityTransactorsForState(env.header, env.state))
 	for {
 		// In the following three cases, we will interrupt the execution of the transaction.
 		// (1) new head block event arrival, the interrupt signal is 1
