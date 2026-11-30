@@ -840,7 +840,6 @@ func TestCommitTransactionsRefreshesPriorityOncePerTx(t *testing.T) {
 
 	w := &worker{chain: chain, chainConfig: chainConfig}
 	signer := types.LatestSigner(chainConfig)
-	statedb, _ := chain.StateAt(genesis.Root())
 	header := &types.Header{
 		Number:     big.NewInt(1),
 		GasLimit:   8_000_000,
@@ -849,12 +848,11 @@ func TestCommitTransactionsRefreshesPriorityOncePerTx(t *testing.T) {
 		Difficulty: big.NewInt(1),
 		Time:       uint64(time.Now().Unix()),
 	}
-	env := &environment{
-		signer:  signer,
-		state:   statedb,
-		header:  header,
-		gasPool: new(core.GasPool).AddGas(header.GasLimit),
+	env, err := w.makeEnv(genesis, header, common.Address{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer env.discard()
 	const n = 3
 	var txs types.Transactions
 	for i := uint64(0); i < n; i++ {
@@ -1052,9 +1050,12 @@ func TestCommitTransactionsFollowsPriorityListChanges(t *testing.T) {
 	if err := engine.Prepare(chain, header); err != nil {
 		t.Fatal(err)
 	}
-	statedb, _ := chain.StateAt(genesis.Root())
-	env := &environment{signer: signer, state: statedb, header: header, coinbase: coinbase}
 	w := &worker{chain: chain, chainConfig: chainConfig}
+	env, err := w.makeEnv(genesis, header, coinbase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.discard()
 	if err := w.commitTransactions(env, types.NewTransactionsByPriceAndNonce(signer, pending, header.BaseFee), nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1099,4 +1100,205 @@ func TestCommitTransactionsFollowsPriorityListChanges(t *testing.T) {
 			t.Errorf("step %d: block processing gave %v, want the priority tx refused", i, err)
 		}
 	}
+}
+
+// fillTransactions commits a block in up to three batches: priority, local and
+// remote transactions. The priority transactors must be read at the start of
+// the block and after each transaction to their contract, as block processing
+// reads them, and not again at the start of each batch.
+func TestFillTransactionsReadsPriorityListOncePerBlock(t *testing.T) {
+	var (
+		contract  = common.HexToAddress("0x9999999999999999999999999999999999999999")
+		forwarder = common.HexToAddress("0x8888888888888888888888888888888888888888")
+		coinbase  = common.HexToAddress("0x7777777777777777777777777777777777777777")
+		recipient = common.HexToAddress("0x6666666666666666666666666666666666666666")
+	)
+	chainConfig := new(params.ChainConfig)
+	*chainConfig = *params.AllEthashProtocolChanges
+	chainConfig.LondonBlock = big.NewInt(0)
+	chainConfig.PriorityTransactorsContractAddress = contract
+	signer := types.LatestSigner(chainConfig)
+
+	// J is always listed. K is listed while slot 0 of the contract is set,
+	// as it is at genesis.
+	jKey, _ := crypto.GenerateKey()
+	kKey, _ := crypto.GenerateKey()
+	meta := func(key *ecdsa.PrivateKey) prioritytransactors.ETNPriorityTransactorsInterfaceTransactorMeta {
+		return prioritytransactors.ETNPriorityTransactorsInterfaceTransactorMeta{
+			PublicKey: hexutil.Encode(crypto.FromECDSAPub(&key.PublicKey)),
+			Name:      "test",
+		}
+	}
+	contractABI, err := abi.JSON(strings.NewReader(prioritytransactors.ETNPriorityTransactorsInterfaceMetaData.ABI))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs := contractABI.Methods["getTransactors"].Outputs
+	jOnly, err := outputs.Pack([]prioritytransactors.ETNPriorityTransactorsInterfaceTransactorMeta{meta(jKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	both, err := outputs.Pack([]prioritytransactors.ETNPriorityTransactorsInterfaceTransactorMeta{meta(jKey), meta(kKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	word := func(v byte) []byte { return common.LeftPadBytes([]byte{v}, 32) }
+	tx := func(key *ecdsa.PrivateKey, tip int64, to common.Address, data []byte) *types.Transaction {
+		tx, err := types.SignNewTx(key, signer, &types.DynamicFeeTx{
+			ChainID: chainConfig.ChainID, GasTipCap: big.NewInt(tip * params.GWei), GasFeeCap: big.NewInt(100 * params.GWei),
+			Gas: 100_000, To: &to, Data: data,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	priorityTx := func(key, priorityKey *ecdsa.PrivateKey, to common.Address, data []byte) *types.Transaction {
+		tx, err := types.SignNewPriorityTx(key, priorityKey, signer, &types.PriorityTx{
+			ChainID: chainConfig.ChainID, GasTipCap: big.NewInt(2 * params.GWei), GasFeeCap: big.NewInt(100 * params.GWei),
+			Gas: 100_000, To: &to, Value: common.Big1, Data: data,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	// newNode returns a mining worker with its own chain and pool, and a
+	// second chain that checks the worker's blocks the way validators do.
+	newNode := func(t *testing.T, prioritise bool, senders ...*ecdsa.PrivateKey) (*worker, *core.TxPool, *core.BlockChain) {
+		alloc := core.GenesisAlloc{
+			contract: {
+				Code:    priorityListContract([2][]byte{jOnly, both}),
+				Storage: map[common.Hash]common.Hash{{}: common.BigToHash(common.Big1)},
+				Balance: big.NewInt(0),
+			},
+			forwarder: {Code: forwarderContract(contract), Balance: big.NewInt(0)},
+		}
+		for _, key := range senders {
+			alloc[crypto.PubkeyToAddress(key.PublicKey)] = core.GenesisAccount{Balance: big.NewInt(params.Ether)}
+		}
+		gspec := &core.Genesis{Config: chainConfig, Alloc: alloc, GasLimit: 10_000_000}
+		newChain := func() (*core.BlockChain, ethdb.Database) {
+			db := rawdb.NewMemoryDatabase()
+			gspec.MustCommit(db)
+			chain, err := core.NewBlockChain(db, nil, chainConfig, ethash.NewFaker(), vm.Config{}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(chain.Stop)
+			return chain, db
+		}
+		chain, db := newChain()
+		validator, _ := newChain()
+		poolConfig := core.DefaultTxPoolConfig
+		poolConfig.Journal = ""
+		pool := core.NewTxPool(poolConfig, chainConfig, chain)
+		t.Cleanup(pool.Stop)
+		w := &worker{
+			config:      &Config{GasCeil: 10_000_000, PrioritiseElectroneum: prioritise},
+			chainConfig: chainConfig,
+			engine:      ethash.NewFaker(),
+			chain:       chain,
+			eth:         &testWorkerBackend{db: db, txPool: pool, chain: chain},
+		}
+		return w, pool, validator
+	}
+	mine := func(t *testing.T, w *worker, validator *core.BlockChain) *types.Block {
+		t.Helper()
+		parent := w.chain.CurrentBlock()
+		env, err := w.prepareWork(&generateParams{timestamp: parent.Time() + 10, coinbase: coinbase, noUncle: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer env.discard()
+		if err := w.fillTransactions(nil, env); err != nil {
+			t.Fatal(err)
+		}
+		block, err := w.engine.FinalizeAndAssemble(w.chain, env.header, env.state, env.txs, nil, env.receipts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := validator.InsertChain(types.Blocks{block}); err != nil {
+			t.Fatalf("validators reject the miner's block %d: %v", block.NumberU64(), err)
+		}
+		if _, err := w.chain.InsertChain(types.Blocks{block}); err != nil {
+			t.Fatal(err)
+		}
+		return block
+	}
+	included := func(block *types.Block, tx *types.Transaction) bool {
+		return block.Transaction(tx.Hash()) != nil
+	}
+
+	// A local priority tx stays in the pool when its key is unlisted. If a
+	// priority tx then lists the key again through another contract, it goes
+	// in the priority batch and the local tx in the next one. Block processing
+	// doesn't read the list again after that, so the local tx can't go in.
+	t.Run("listed again through another contract", func(t *testing.T) {
+		jSender, kSender, unlister := keyFor(t), keyFor(t), keyFor(t)
+		w, pool, validator := newNode(t, true, jSender, kSender, unlister)
+
+		kTx := priorityTx(kSender, kKey, recipient, nil)
+		unlist := tx(unlister, 3, contract, word(0)) // outbids kTx
+		if err := pool.AddLocal(kTx); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.AddLocal(unlist); err != nil {
+			t.Fatal(err)
+		}
+		block := mine(t, w, validator)
+		if !included(block, unlist) || included(block, kTx) {
+			t.Fatalf("block 1 should unlist K and leave its tx out, has %d txs", len(block.Transactions()))
+		}
+		for deadline := time.Now().Add(5 * time.Second); pool.Get(unlist.Hash()) != nil; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("pool didn't move on to block 1")
+			}
+		}
+		if pool.Get(kTx.Hash()) == nil {
+			t.Fatal("the pool no longer keeps a local priority tx whose key was unlisted; this test needs another way in")
+		}
+		relist := priorityTx(jSender, jKey, forwarder, word(1))
+		if errs := pool.AddRemotesSync([]*types.Transaction{relist}); errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		block = mine(t, w, validator)
+		if !included(block, relist) {
+			t.Fatal("block 2 is missing the tx that lists K again")
+		}
+		if included(block, kTx) {
+			t.Fatal("block 2 has K's tx, but K isn't listed for block processing yet")
+		}
+	})
+
+	// A local tx unlists K through another contract and K's priority tx is
+	// remote, so it's in the next batch. Block processing still has K listed
+	// at that point, so the miner can include it.
+	t.Run("unlisted through another contract", func(t *testing.T) {
+		kSender, unlister := keyFor(t), keyFor(t)
+		w, pool, validator := newNode(t, false, kSender, unlister)
+
+		unlist := tx(unlister, 3, forwarder, word(0))
+		kTx := priorityTx(kSender, kKey, recipient, nil)
+		if err := pool.AddLocal(unlist); err != nil {
+			t.Fatal(err)
+		}
+		if errs := pool.AddRemotesSync([]*types.Transaction{kTx}); errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		block := mine(t, w, validator)
+		if !included(block, unlist) || !included(block, kTx) {
+			t.Fatalf("block should have the unlisting tx and K's tx, has %d txs", len(block.Transactions()))
+		}
+	})
+}
+
+func keyFor(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
