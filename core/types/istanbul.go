@@ -86,28 +86,44 @@ func ExtractIstanbulExtra(h *Header) (*IstanbulExtra, error) {
 }
 
 // FilteredHeader returns a filtered header which some information (like seal, committed seals)
-// are clean to fulfill the Istanbul hash rules. It first check if the extradata can be extracted into IstanbulExtra if that fails,
-// it extracts extradata into QBFTExtra struct
+// are clean to fulfill the Istanbul hash rules. Extra-data that decodes as QBFT
+// is always hashed as QBFT; the legacy Istanbul format is only tried when it
+// doesn't. It returns nil if neither decodes.
+//
+// The legacy decode starts IstanbulExtraVanity bytes into the extra-data, which
+// for a QBFT header is inside the RLP-encoded vanity once that's longer than
+// 32 bytes. A proposer who writes a long enough vanity can make that decode
+// succeed, and the legacy filter only blanks the committed seals inside its
+// misreading of the bytes, so the block hash would then change with the number
+// of committed seals attached while the seals themselves stay valid. Checking
+// QBFT first means the proposer's bytes never pick the format. The order only
+// matters for extra-data that decodes both ways, and no mainnet block does, so
+// no existing hash changes.
 func FilteredHeader(h *Header) *Header {
-	// Check if the header extradata can be decoded in IstanbulExtra, if yes, then call IstanbulFilteredHeader()
-	// if not then call QBFTFilteredHeader()
-	_, err := extractIstanbulExtraForHash(h)
-	if err != nil {
-		return QBFTFilteredHeader(h)
+	if qbftExtra, err := extractQBFTExtraForHash(h); err == nil {
+		return qbftFilteredHeader(h, qbftExtra, 0)
 	}
-	return IstanbulFilteredHeader(h, true)
+	if istanbulExtra, err := extractIstanbulExtraForHash(h); err == nil {
+		return istanbulFilteredHeader(h, istanbulExtra, true)
+	}
+	return nil
 }
 
 // IstanbulFilteredHeader returns a filtered header which some information (like seal, committed seals)
 // are clean to fulfill the Istanbul hash rules. It returns nil if the extra-data cannot be
 // decoded/encoded by rlp.
 func IstanbulFilteredHeader(h *Header, keepSeal bool) *Header {
-	newHeader := CopyHeader(h)
-	istanbulExtra, err := extractIstanbulExtraForHash(newHeader)
+	istanbulExtra, err := extractIstanbulExtraForHash(h)
 	if err != nil {
 		return nil
 	}
+	return istanbulFilteredHeader(h, istanbulExtra, keepSeal)
+}
 
+// istanbulFilteredHeader is IstanbulFilteredHeader for extra-data that has
+// already been decoded from h.
+func istanbulFilteredHeader(h *Header, istanbulExtra *IstanbulExtra, keepSeal bool) *Header {
+	newHeader := CopyHeader(h)
 	if !keepSeal {
 		istanbulExtra.Seal = []byte{}
 	}
@@ -252,12 +268,17 @@ func QBFTFilteredHeader(h *Header) *Header {
 // QBFTFilteredHeaderWithRound returns the copy of the header with round number set to the given round number
 // and commit seal set to its null value
 func QBFTFilteredHeaderWithRound(h *Header, round uint32) *Header {
-	newHeader := CopyHeader(h)
-	qbftExtra, err := extractQBFTExtraForHash(newHeader)
+	qbftExtra, err := extractQBFTExtraForHash(h)
 	if err != nil {
 		return nil
 	}
+	return qbftFilteredHeader(h, qbftExtra, round)
+}
 
+// qbftFilteredHeader is QBFTFilteredHeaderWithRound for extra-data that has
+// already been decoded from h.
+func qbftFilteredHeader(h *Header, qbftExtra *QBFTExtra, round uint32) *Header {
+	newHeader := CopyHeader(h)
 	qbftExtra.CommittedSeal = [][]byte{}
 	qbftExtra.ProposerSeal = []byte{}
 	qbftExtra.Round = round

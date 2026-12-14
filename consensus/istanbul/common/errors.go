@@ -23,6 +23,10 @@ var (
 	// ErrInvalidExtraDataFormat is returned when the extra data format is incorrect
 	ErrInvalidExtraDataFormat = errors.New("invalid extra data format")
 
+	// ErrInvalidVanityLength is returned if a header's extra-data vanity is not
+	// exactly IstanbulExtraVanity bytes long.
+	ErrInvalidVanityLength = errors.New("invalid extra data vanity length")
+
 	// ErrInvalidMixDigest is returned if a block's mix digest is not Istanbul digest.
 	ErrInvalidMixDigest = errors.New("invalid Istanbul mix digest")
 

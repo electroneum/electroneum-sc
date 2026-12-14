@@ -154,6 +154,19 @@ func (e *Engine) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 		return istanbulcommon.ErrInvalidExtraDataFormat
 	}
 
+	// The vanity has to be exactly 32 bytes. Header.Hash picks the hashing
+	// format by trying to decode the extra-data from byte 32 onwards, which in a
+	// longer vanity is the proposer's own bytes, and a proposer who arranges
+	// them right gets a block whose hash depends on how many committed seals are
+	// attached. FilteredHeader no longer lets those bytes decide, but a vanity
+	// the proposer can shape into other RLP is worth refusing outright.
+	//
+	// Deliberately not fork-gated: Prepare always writes a 32-byte vanity, and
+	// every block on mainnet has one.
+	if len(extra.VanityData) != types.IstanbulExtraVanity {
+		return istanbulcommon.ErrInvalidVanityLength
+	}
+
 	// Reject malformed validator votes here, while validating this block, rather
 	// than only later when this header is applied to a voting snapshot. See
 	// validateVote for why deferring it halts the chain.
@@ -515,11 +528,20 @@ func (e *Engine) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.Time = uint64(time.Now().Unix())
 	}
 
-	// add validators in snapshot to extraData's validators section
-	return ApplyHeaderQBFTExtra(
-		header,
-		WriteValidators(validator.SortedAddresses(validators.List())),
-	)
+	// Coming in, the extra-data is whatever the miner was configured with:
+	// raw bytes, never QBFT-encoded, and only ever used as the vanity. Pad or
+	// cut them to the 32 bytes verifyHeader accepts and build the QBFT
+	// extra-data from scratch, with the snapshot's validators. Going through
+	// getExtra would try to decode 32 bytes or more as QBFT, which fails for
+	// anything that isn't already encoded and stops this node building blocks,
+	// and keeps the decoded vanity whatever its length when it is.
+	vanity := make([]byte, types.IstanbulExtraVanity)
+	copy(vanity, header.Extra)
+	return setExtra(header, &types.QBFTExtra{
+		VanityData:    vanity,
+		Validators:    validator.SortedAddresses(validators.List()),
+		CommittedSeal: [][]byte{},
+	})
 }
 
 func WriteValidators(validators []common.Address) ApplyQBFTExtra {
@@ -725,13 +747,12 @@ func (e *Engine) ReadVote(header *types.Header) (candidate common.Address, autho
 
 func getExtra(header *types.Header) (*types.QBFTExtra, error) {
 	// A sub-32-byte (IstanbulExtraVanity) Extra means the QBFT extra-data has not
-	// been written yet. This is the normal state of a freshly-built header in
-	// Prepare/Seal/CommitHeader, whose Extra is empty until we add the validators,
-	// seals, etc., so bootstrap an empty QBFTExtra with padded vanity for the
-	// write path to populate.
+	// been written yet, as on a freshly-built header, so bootstrap an empty
+	// QBFTExtra with padded vanity for the write path to populate. Prepare builds
+	// its extra-data itself, so the headers Seal, CommitHeader and WriteVote get
+	// already carry a full one.
 	//
-	// Keep this lenient: turning it into an error would make Prepare fail and halt
-	// block production. It is not a validation gap on the read side either -- a
+	// Being lenient here is not a validation gap on the read side -- a
 	// header reaching ReadVote/snapApplyHeader is an already-finalized block that
 	// always carries a full Extra (verifyHeader rejects undecodable extra-data and
 	// verifyCommittedSeals requires a 2F+1 committed-seal quorum), so this branch
