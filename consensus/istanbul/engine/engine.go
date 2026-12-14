@@ -154,6 +154,19 @@ func (e *Engine) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 		return istanbulcommon.ErrInvalidExtraDataFormat
 	}
 
+	// The vanity has to be exactly 32 bytes. Header.Hash picks the hashing
+	// format by trying to decode the extra-data from byte 32 onwards, which in a
+	// longer vanity is the proposer's own bytes, and a proposer who arranges
+	// them right gets a block whose hash depends on how many committed seals are
+	// attached. FilteredHeader no longer lets those bytes decide, but a vanity
+	// the proposer can shape into other RLP is worth refusing outright.
+	//
+	// Deliberately not fork-gated: Prepare always writes a 32-byte vanity, and
+	// every block on mainnet has one.
+	if len(extra.VanityData) != types.IstanbulExtraVanity {
+		return istanbulcommon.ErrInvalidVanityLength
+	}
+
 	// Reject malformed validator votes here, while validating this block, rather
 	// than only later when this header is applied to a voting snapshot. See
 	// validateVote for why deferring it halts the chain.
@@ -518,8 +531,21 @@ func (e *Engine) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 	// add validators in snapshot to extraData's validators section
 	return ApplyHeaderQBFTExtra(
 		header,
+		writeVanityLength,
 		WriteValidators(validator.SortedAddresses(validators.List())),
 	)
+}
+
+// writeVanityLength pads or trims the vanity to exactly IstanbulExtraVanity
+// bytes, the only length verifyHeader accepts. The miner's extra-data can be
+// up to 65 bytes on Istanbul chains, and getExtra keeps whatever vanity is in it
+// when it's 32 bytes or more and already QBFT-encoded, so without this a node
+// configured that way would build blocks every other node rejects.
+func writeVanityLength(qbftExtra *types.QBFTExtra) error {
+	vanity := make([]byte, types.IstanbulExtraVanity)
+	copy(vanity, qbftExtra.VanityData)
+	qbftExtra.VanityData = vanity
+	return nil
 }
 
 func WriteValidators(validators []common.Address) ApplyQBFTExtra {
