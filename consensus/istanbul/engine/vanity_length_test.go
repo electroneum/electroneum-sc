@@ -272,41 +272,67 @@ func TestVerifyHeaderVanityLength(t *testing.T) {
 	}
 }
 
-// Prepare writes a 32-byte vanity whatever the miner's extra-data holds, so a
-// node can't build blocks the rule above rejects.
+// Prepare takes the miner's extra-data as raw vanity, whatever it holds, cut or
+// padded to the 32 bytes verifyHeader accepts. It must never fail over it: a
+// node whose Prepare fails builds no blocks. Up to 31 bytes it must build
+// exactly the extra-data it always has.
 func TestPrepareVanityLength(t *testing.T) {
 	_, addrs := newValidators(t, 4)
 	valSet := validator.NewSet(addrs, istanbul.NewProposerPolicy(istanbul.RoundRobin))
+	sorted := validator.SortedAddresses(valSet.List())
 	engine := NewEngine(&istanbul.Config{}, addrs[0], nil)
 	chain := newForkAwareChain(preForkConfig())
 	parent := vanityTestParent(t, addrs)
 	chain.addHeader(parent)
 
-	long := bytes.Repeat([]byte{0x42}, 40)
-	longExtra, err := rlp.EncodeToBytes(&types.QBFTExtra{VanityData: long})
-	if err != nil {
-		t.Fatal(err)
+	text := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = 'a' + byte(i%26)
+		}
+		return b
+	}
+	encode := func(v interface{}) []byte {
+		b, err := rlp.EncodeToBytes(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
 	}
 	for _, tt := range []struct {
 		name  string
 		extra []byte
-		want  []byte
 	}{
-		{"empty", nil, make([]byte, 32)},
-		{"short raw", []byte("etn-sc"), append([]byte("etn-sc"), make([]byte, 26)...)},
-		{"long qbft-encoded", longExtra, long[:32]},
+		{"empty", nil},
+		{"short", []byte("etn-sc")},
+		{"31 bytes", text(31)},
+		{"32 bytes, the most miner_setExtra allows", text(32)},
+		{"33 bytes", text(33)},
+		{"65 bytes, the most --miner.extradata allows", text(65)},
+		{"default with a long Go version", encode([]interface{}{uint(0x060000), "geth", "go1.24.12 X:nocoverageredesign", "linux"})},
+		{"already QBFT-encoded", encode(&types.QBFTExtra{VanityData: text(40)})},
 	} {
 		hdr := vanityTestChild(parent, addrs[0])
-		hdr.Extra = tt.extra
+		hdr.Extra = append([]byte{}, tt.extra...)
 		if err := engine.Prepare(chain, hdr, valSet); err != nil {
-			t.Fatalf("%s: Prepare: %v", tt.name, err)
+			t.Errorf("%s: Prepare: %v", tt.name, err)
+			continue
 		}
 		extra, err := types.ExtractQBFTExtra(hdr)
 		if err != nil {
-			t.Fatalf("%s: %v", tt.name, err)
+			t.Errorf("%s: %v", tt.name, err)
+			continue
 		}
-		if !bytes.Equal(extra.VanityData, tt.want) {
-			t.Errorf("%s: vanity %x, want %x", tt.name, extra.VanityData, tt.want)
+		want := make([]byte, types.IstanbulExtraVanity)
+		copy(want, tt.extra)
+		if !bytes.Equal(extra.VanityData, want) {
+			t.Errorf("%s: vanity %x, want %x", tt.name, extra.VanityData, want)
+		}
+		if len(tt.extra) < types.IstanbulExtraVanity {
+			unchanged := encode(&types.QBFTExtra{VanityData: want, Validators: sorted, CommittedSeal: [][]byte{}})
+			if !bytes.Equal(hdr.Extra, unchanged) {
+				t.Errorf("%s: extra-data changed:\nhave %x\nwant %x", tt.name, hdr.Extra, unchanged)
+			}
 		}
 	}
 }

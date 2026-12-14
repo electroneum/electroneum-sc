@@ -528,24 +528,20 @@ func (e *Engine) Prepare(chain consensus.ChainHeaderReader, header *types.Header
 		header.Time = uint64(time.Now().Unix())
 	}
 
-	// add validators in snapshot to extraData's validators section
-	return ApplyHeaderQBFTExtra(
-		header,
-		writeVanityLength,
-		WriteValidators(validator.SortedAddresses(validators.List())),
-	)
-}
-
-// writeVanityLength pads or trims the vanity to exactly IstanbulExtraVanity
-// bytes, the only length verifyHeader accepts. The miner's extra-data can be
-// up to 65 bytes on Istanbul chains, and getExtra keeps whatever vanity is in it
-// when it's 32 bytes or more and already QBFT-encoded, so without this a node
-// configured that way would build blocks every other node rejects.
-func writeVanityLength(qbftExtra *types.QBFTExtra) error {
+	// Coming in, the extra-data is whatever the miner was configured with:
+	// raw bytes, never QBFT-encoded, and only ever used as the vanity. Pad or
+	// cut them to the 32 bytes verifyHeader accepts and build the QBFT
+	// extra-data from scratch, with the snapshot's validators. Going through
+	// getExtra would try to decode 32 bytes or more as QBFT, which fails for
+	// anything that isn't already encoded and stops this node building blocks,
+	// and keeps the decoded vanity whatever its length when it is.
 	vanity := make([]byte, types.IstanbulExtraVanity)
-	copy(vanity, qbftExtra.VanityData)
-	qbftExtra.VanityData = vanity
-	return nil
+	copy(vanity, header.Extra)
+	return setExtra(header, &types.QBFTExtra{
+		VanityData:    vanity,
+		Validators:    validator.SortedAddresses(validators.List()),
+		CommittedSeal: [][]byte{},
+	})
 }
 
 func WriteValidators(validators []common.Address) ApplyQBFTExtra {
@@ -751,13 +747,12 @@ func (e *Engine) ReadVote(header *types.Header) (candidate common.Address, autho
 
 func getExtra(header *types.Header) (*types.QBFTExtra, error) {
 	// A sub-32-byte (IstanbulExtraVanity) Extra means the QBFT extra-data has not
-	// been written yet. This is the normal state of a freshly-built header in
-	// Prepare/Seal/CommitHeader, whose Extra is empty until we add the validators,
-	// seals, etc., so bootstrap an empty QBFTExtra with padded vanity for the
-	// write path to populate.
+	// been written yet, as on a freshly-built header, so bootstrap an empty
+	// QBFTExtra with padded vanity for the write path to populate. Prepare builds
+	// its extra-data itself, so the headers Seal, CommitHeader and WriteVote get
+	// already carry a full one.
 	//
-	// Keep this lenient: turning it into an error would make Prepare fail and halt
-	// block production. It is not a validation gap on the read side either -- a
+	// Being lenient here is not a validation gap on the read side -- a
 	// header reaching ReadVote/snapApplyHeader is an already-finalized block that
 	// always carries a full Extra (verifyHeader rejects undecodable extra-data and
 	// verifyCommittedSeals requires a 2F+1 committed-seal quorum), so this branch
