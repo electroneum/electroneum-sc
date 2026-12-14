@@ -156,10 +156,17 @@ func (sb *Backend) Prepare(chain consensus.ChainHeaderReader, header *types.Head
 	var addresses []common.Address
 	var authorizes []bool
 	for address, authorize := range sb.candidates {
-		if snap.checkVote(address, authorize) {
-			addresses = append(addresses, address)
-			authorizes = append(authorizes, authorize)
+		if !snap.checkVote(address, authorize) {
+			continue
 		}
+		// With one validator left, a single vote is a majority, so voting it
+		// out would empty the set and nothing could seal the next block.
+		if !authorize && snap.ValSet.Size() == 1 {
+			log.Warn("IBFT: not voting out the last validator", "address", address)
+			continue
+		}
+		addresses = append(addresses, address)
+		authorizes = append(authorizes, authorize)
 	}
 	sb.candidatesLock.RUnlock()
 
