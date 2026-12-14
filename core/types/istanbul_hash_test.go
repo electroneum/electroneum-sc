@@ -32,9 +32,9 @@ import (
 // over 1.6GB per Header.Hash call. Peers could make us hash such a header
 // before anything checked its size.
 
-// The filtered-header functions as they were before the hash path stopped
-// decoding committed seals. Block hashes are consensus, so the new path has to
-// agree with these on every input, valid or not.
+// The filtered-header functions built on the full decoders, which keep the
+// committed seals. Block hashes are consensus, so the hash path, which skips
+// the seals, has to agree with these on every input, valid or not.
 
 func referenceHash(h *Header) common.Hash {
 	if h != nil && h.MixDigest == IstanbulDigest {
@@ -46,6 +46,19 @@ func referenceHash(h *Header) common.Hash {
 }
 
 func referenceFilteredHeader(h *Header) *Header {
+	if _, err := ExtractQBFTExtra(h); err == nil {
+		return referenceQBFTFilteredHeaderWithRound(h, 0)
+	}
+	if _, err := ExtractIstanbulExtra(h); err == nil {
+		return referenceIstanbulFilteredHeader(h, true)
+	}
+	return nil
+}
+
+// legacyFirstFilteredHeader is FilteredHeader as it was before it checked QBFT
+// first: legacy Istanbul whenever that decodes, QBFT otherwise. The two orders
+// may only disagree on extra-data that decodes both ways.
+func legacyFirstFilteredHeader(h *Header) *Header {
 	if _, err := ExtractIstanbulExtra(h); err != nil {
 		return referenceQBFTFilteredHeaderWithRound(h, 0)
 	}
@@ -116,6 +129,15 @@ func checkHashParity(t *testing.T, extra []byte) {
 	}
 	if have, want := encodedHeader(FilteredHeader(h)), encodedHeader(referenceFilteredHeader(h)); !bytes.Equal(have, want) {
 		t.Fatalf("FilteredHeader mismatch for extra %x:\nhave %x\nwant %x", extra, have, want)
+	}
+	// Checking QBFT first must not change the hash of anything that doesn't
+	// decode both ways.
+	_, qbftErr := ExtractQBFTExtra(h)
+	_, istanbulErr := ExtractIstanbulExtra(h)
+	if qbftErr != nil || istanbulErr != nil {
+		if have, want := encodedHeader(FilteredHeader(h)), encodedHeader(legacyFirstFilteredHeader(h)); !bytes.Equal(have, want) {
+			t.Fatalf("FilteredHeader changed for extra %x that only decodes one way:\nhave %x\nwant %x", extra, have, want)
+		}
 	}
 	for _, keep := range []bool{true, false} {
 		if have, want := encodedHeader(IstanbulFilteredHeader(h, keep)), encodedHeader(referenceIstanbulFilteredHeader(h, keep)); !bytes.Equal(have, want) {
@@ -215,6 +237,17 @@ func hashParitySeeds(t testing.TB) [][]byte {
 		wrapList(append(append([]byte{}, mustEncode(t, vanity)...), 0xc0, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00, 0xc0)),
 		wrapList(append(append([]byte{}, mustEncode(t, vanity)...), 0xc0, 0x80, 0x80, 0xc0)),
 	)
+	// QBFT extra-data whose long vanity also makes it decode as legacy
+	// Istanbul, before and after the proposer seal, plus the same vanity with
+	// one seal more, which no longer does.
+	for _, ps := range [][]byte{nil, seal(0x91)} {
+		seals := [][]byte{seal(0xa1), seal(0xa2), seal(0xa3)}
+		crafted := &QBFTExtra{VanityData: make([]byte, 400), Validators: vals, CommittedSeal: seals, ProposerSeal: ps}
+		crafted.VanityData = legacyCraftedVanity(t, crafted)
+		seeds = append(seeds, mustEncode(t, crafted))
+		crafted.CommittedSeal = append(seals, seal(0xa4))
+		seeds = append(seeds, mustEncode(t, crafted))
+	}
 	return seeds
 }
 
