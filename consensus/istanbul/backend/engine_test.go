@@ -323,10 +323,16 @@ func TestVerifyHeader(t *testing.T) {
 		t.Errorf("error mismatch: have %v, want %v", err, istanbulcommon.ErrInvalidTimestamp)
 	}
 
-	// future block
+	// future block: only a header that passes every other check, committed
+	// seals included, is a future block. An unsealed one fails on its seals.
 	block = makeBlockWithoutSeal(chain, engine, chain.Genesis(), true)
 	header = block.Header()
 	header.Time = uint64(time.Now().Unix() + 10)
+	err = engine.VerifyHeader(chain, header, false)
+	if err != istanbulcommon.ErrEmptyCommittedSeals {
+		t.Errorf("error mismatch: have %v, want %v", err, istanbulcommon.ErrEmptyCommittedSeals)
+	}
+	header = commitWithProposerSeal(t, engine, types.NewBlockWithHeader(header)).Header()
 	err = engine.VerifyHeader(chain, header, false)
 	if err != consensus.ErrFutureBlock {
 		t.Errorf("error mismatch: have %v, want %v", err, consensus.ErrFutureBlock)

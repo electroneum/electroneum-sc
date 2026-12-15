@@ -119,14 +119,21 @@ func (e *Engine) VerifyBlockProposal(chain consensus.ChainHeaderReader, block *t
 	}
 
 	// verify the header of proposed block
-	err := e.VerifyHeader(chain, block.Header(), nil, validators)
-	if err == nil || err == istanbulcommon.ErrEmptyCommittedSeals {
-		// ignore errEmptyCommittedSeals error because we don't have the committed seals yet
-		return 0, nil
-	} else if err == consensus.ErrFutureBlock {
-		return time.Until(time.Unix(int64(block.Header().Time), 0)), consensus.ErrFutureBlock
+	header := block.Header()
+	err := e.VerifyHeader(chain, header, nil, validators)
+	if err == istanbulcommon.ErrEmptyCommittedSeals {
+		// A proposal has no committed seals yet, so verifyHeader stops there
+		// without looking at the time. Do it here: a proposal that is otherwise
+		// fine but early is handled again once its time comes.
+		if e.isFutureHeader(header) {
+			err = consensus.ErrFutureBlock
+		} else {
+			err = nil
+		}
 	}
-
+	if err == consensus.ErrFutureBlock {
+		return time.Until(time.Unix(int64(header.Time), 0)), consensus.ErrFutureBlock
+	}
 	return 0, err
 }
 
@@ -141,12 +148,6 @@ func (e *Engine) VerifyHeader(chain consensus.ChainHeaderReader, header *types.H
 func (e *Engine) verifyHeader(chain consensus.ChainHeaderReader, header *types.Header, parents []*types.Header, validators istanbul.ValidatorSet) error {
 	if header.Number == nil {
 		return istanbulcommon.ErrUnknownBlock
-	}
-
-	// Don't waste time checking blocks from the future (adjusting for allowed threshold)
-	adjustedTimeNow := time.Now().Add(time.Duration(e.cfg.GetConfig(header.Number).AllowedFutureBlockTime) * time.Second).Unix()
-	if header.Time > uint64(adjustedTimeNow) {
-		return consensus.ErrFutureBlock
 	}
 
 	extra, err := types.ExtractQBFTExtra(header)
@@ -208,7 +209,30 @@ func (e *Engine) verifyHeader(chain consensus.ChainHeaderReader, header *types.H
 		}
 	}
 
-	return e.verifyCascadingFields(chain, header, validators, parents)
+	if err := e.verifyCascadingFields(chain, header, validators, parents); err != nil {
+		return err
+	}
+
+	// Only a header that passed everything else, committed seals included, is
+	// told it's from the future. Callers treat ErrFutureBlock as "fine, just
+	// early": the block fetcher doesn't drop the peer and hands the block to
+	// import, which recovers every sender and keeps the block around to retry.
+	// Checked first, as it used to be, that let anyone get an unsealed junk
+	// block that far just by dating it a few seconds ahead.
+	//
+	// Not fork-gated: the same headers are accepted and rejected as before,
+	// only the error a header that fails both checks gets is different.
+	if e.isFutureHeader(header) {
+		return consensus.ErrFutureBlock
+	}
+	return nil
+}
+
+// isFutureHeader reports whether a header is dated further ahead of the local
+// clock than AllowedFutureBlockTime allows.
+func (e *Engine) isFutureHeader(header *types.Header) bool {
+	adjustedTimeNow := time.Now().Add(time.Duration(e.cfg.GetConfig(header.Number).AllowedFutureBlockTime) * time.Second).Unix()
+	return header.Time > uint64(adjustedTimeNow)
 }
 
 // verifyEmbeddedValidators checks a header's embedded validator list against the
