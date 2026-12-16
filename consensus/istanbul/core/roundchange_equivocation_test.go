@@ -76,11 +76,11 @@ func newSigningCore(valSet istanbul.ValidatorSet, self common.Address, key *ecds
 	return c, backend
 }
 
-// wireBlock is a block for sequence 1 that survives being sent in a
-// ROUND-CHANGE: it has a QBFT extra to hash and a body matching its header.
-func wireBlock(t *testing.T, coinbase common.Address, time uint64) *types.Block {
+// wireBlock is a block that survives being sent in a ROUND-CHANGE: it has a
+// QBFT extra to hash and a body matching its header.
+func wireBlock(t *testing.T, number int64, coinbase common.Address, time uint64) *types.Block {
 	t.Helper()
-	header := makeProposalBlock(t, 1).Header()
+	header := makeProposalBlock(t, number).Header()
 	header.Coinbase = coinbase
 	header.Time = time
 	return types.NewBlock(header, nil, nil, nil, trie.NewStackTrie(nil))
@@ -120,10 +120,10 @@ func TestHandleEncodedMsg_ConflictingRoundChangeDoesNotStopProposal(t *testing.T
 					t.Fatal("test setup: not the round 1 proposer")
 				}
 				quorum := c.QuorumSize()
-				own := wireBlock(t, proposer, 2)
+				own := wireBlock(t, 1, proposer, 2)
 				c.current.pendingRequest = &Request{Proposal: own}
 
-				prepared := wireBlock(t, attacker, 1)
+				prepared := wireBlock(t, 1, attacker, 1)
 				var prepares []*qbfttypes.Prepare
 				for _, v := range vals[:quorum] {
 					p := qbfttypes.NewPrepare(big.NewInt(1), big.NewInt(0), prepared.Hash())
@@ -332,4 +332,88 @@ func TestHandleRoundChange_PreparedBlockStaysBacked(t *testing.T) {
 			t.Fatalf("trial %d: prepared block held with every ROUND-CHANGE in doesn't justify: %v", trial, err)
 		}
 	}
+}
+
+// failingCommitBackend fails every commit, can be told a block is bad, and
+// keeps the ROUND-CHANGEs it broadcasts.
+type failingCommitBackend struct {
+	catchUpBackend
+	bad  map[common.Hash]bool
+	sent [][]byte
+}
+
+func (b *failingCommitBackend) Commit(istanbul.Proposal, [][]byte, *big.Int) error {
+	return errors.New("commit failed")
+}
+func (b *failingCommitBackend) HasBadProposal(hash common.Hash) bool { return b.bad[hash] }
+func (b *failingCommitBackend) Broadcast(_ istanbul.ValidatorSet, code uint64, payload []byte) error {
+	if code == qbfttypes.RoundChangeCode {
+		b.sent = append(b.sent, payload)
+	}
+	return nil
+}
+
+// An honest validator can send two ROUND-CHANGEs for the same round: one as
+// soon as its commit fails, and another when its round timer fires. Its
+// prepared block can't change in between, but the block can be marked bad, so
+// the second one may carry the bad-proposal flag where the first didn't. Both
+// have to be taken.
+func TestHandleRoundChange_ResendAfterFailedCommitIsTaken(t *testing.T) {
+	const seq = 5
+	c, _, others := newCatchUpCore(t, seq, 0, seq-1)
+	backend := &failingCommitBackend{catchUpBackend: *c.backend.(*catchUpBackend), bad: make(map[common.Hash]bool)}
+	c.backend = backend
+
+	// Prepared on block in round 0, with a quorum of COMMITs in.
+	block := wireBlock(t, seq, others[0], 1)
+	addrs := append([]common.Address{c.address}, others...)
+	quorum := c.QuorumSize()
+	prepares := makeAttackPrepares(addrs, quorum, seq, 0, block.Hash())
+	view := &istanbul.View{Sequence: big.NewInt(seq), Round: big.NewInt(0)}
+	c.current = newRoundState(view, c.valSet, qbfttypes.NewPreprepare(big.NewInt(seq), big.NewInt(0), block), big.NewInt(0), block, nil, backend.HasBadProposal)
+	c.QBFTPreparedPrepares = prepares
+	c.state = StatePrepared
+	for _, src := range addrs[:quorum] {
+		commit := qbfttypes.NewCommit(big.NewInt(seq), big.NewInt(0), block.Hash(), make([]byte, types.IstanbulExtraSeal))
+		commit.SetSource(src)
+		if err := c.current.QBFTCommits.Add(commit); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c.commitQBFT()                   // fails, so we ask for round 1 straight away
+	backend.bad[block.Hash()] = true // the block gets marked bad meanwhile
+	c.handleTimeoutMsg()             // and we ask again when the timer fires
+	if len(backend.sent) != 2 {
+		t.Fatalf("sent %d ROUND-CHANGEs, want 2", len(backend.sent))
+	}
+
+	peer := newRoundChangeTestCore(4, seq, 1)
+	peer.valSet, peer.roundChangeSet = c.valSet, newRoundChangeSet(c.valSet)
+	peer.roundChangeSet.NewRound(big.NewInt(1))
+	peer.backend = &sealCheckBackend{verifySeals: func(istanbul.Proposal) error { return nil }}
+	for i, payload := range backend.sent {
+		m, err := qbfttypes.Decode(qbfttypes.RoundChangeCode, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc := m.(*qbfttypes.RoundChange)
+		if rc.Round.Int64() != 1 || rc.HasBadProposal != (i == 1) {
+			t.Fatalf("ROUND-CHANGE %d: round %v, bad-proposal flag %v", i+1, rc.Round, rc.HasBadProposal)
+		}
+		rc.SetSource(c.address)
+		for j, p := range rc.Justification {
+			p.SetSource(prepares[j].Source())
+		}
+		if err := peer.handleRoundChange(rc); err != nil {
+			t.Fatalf("ROUND-CHANGE %d refused: %v", i+1, err)
+		}
+	}
+	if stored := peer.roundChangeSet.roundChanges[1].Get(c.address).(*qbfttypes.RoundChange); !stored.HasBadProposal {
+		t.Error("kept the ROUND-CHANGE without the bad-proposal flag")
+	}
+	if _, held := peer.highestPrepared(big.NewInt(1)); held == nil || held.Hash() != block.Hash() {
+		t.Errorf("prepared block held: %v, want %x", held, block.Hash())
+	}
+	assertPreparedBlockBacked(t, peer, 1)
 }
