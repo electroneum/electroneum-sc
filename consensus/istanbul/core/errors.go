@@ -41,4 +41,7 @@ var (
 	errInvalidBlockCoinbase = errors.New("block coinbase does not match PRE-PREPARE source")
 	// errInvalidProposalNumber is returned when a PRE-PREPARE's block isn't for the sequence the message is for
 	errInvalidProposalNumber = errors.New("proposal number does not match PRE-PREPARE sequence")
+	// errConflictingRoundChange is returned when a validator sends a second ROUND-CHANGE for a
+	// round that claims something different was prepared than its first one did
+	errConflictingRoundChange = errors.New("conflicting ROUND-CHANGE from the same validator for this round")
 )
