@@ -307,6 +307,22 @@ func (rcs *roundChangeSet) Add(r *big.Int, msg qbfttypes.QBFTMessage, preparedRo
 	if rcs.roundChanges[round] == nil {
 		rcs.roundChanges[round] = newQBFTMsgSet(rcs.validatorSet)
 	}
+
+	// A validator gets to say once what it had prepared going into a round.
+	// The prepared block kept below comes from whichever message carried it,
+	// but the proposer justifies that block with the messages in this set. If
+	// a later ROUND-CHANGE could replace the message with one claiming nothing
+	// (or something else) was prepared, the block would have nothing left
+	// backing it, and the proposer would refuse to propose. A validator that
+	// did that every round would stall the chain. Honest validators never
+	// change their claim within a round, so a second message that does is
+	// dropped. One that repeats the claim still replaces the old message, so a
+	// copy relayed without its PREPAREs can't keep the full one from counting.
+	if prev, ok := rcs.roundChanges[round].Get(msg.Source()).(*qbfttypes.RoundChange); ok {
+		if rc, ok := msg.(*qbfttypes.RoundChange); !ok || !samePreparedClaim(prev, rc) {
+			return errConflictingRoundChange
+		}
+	}
 	if err := rcs.roundChanges[round].Add(msg); err != nil {
 		return err
 	}
@@ -325,6 +341,20 @@ func (rcs *roundChangeSet) Add(r *big.Int, msg qbfttypes.QBFTMessage, preparedRo
 	}
 
 	return nil
+}
+
+// samePreparedClaim reports whether two ROUND-CHANGEs say the same thing was
+// prepared: nothing, or the same block at the same round. It reads them the way
+// they're signed, where a prepared round without a block hash counts as nothing
+// prepared. The bad-proposal flag isn't part of the claim, and nothing is
+// derived from it until the proposer counts the flags in the set it sends.
+func samePreparedClaim(a, b *qbfttypes.RoundChange) bool {
+	aPrepared := a.PreparedRound != nil && !common.EmptyHash(a.PreparedDigest)
+	bPrepared := b.PreparedRound != nil && !common.EmptyHash(b.PreparedDigest)
+	if aPrepared != bPrepared {
+		return false
+	}
+	return !aPrepared || (a.PreparedRound.Cmp(b.PreparedRound) == 0 && a.PreparedDigest == b.PreparedDigest)
 }
 
 // getRCMessagesForGivenRound return the count ROUND-CHANGE messages
