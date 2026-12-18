@@ -194,43 +194,9 @@ func (c *core) handleRoundChange(roundChange *qbfttypes.RoundChange) error {
 		c.cleanLogger.Info("[Consensus]: <- Received quorum of ROUND-CHANGE messages", "count", currentRoundMessages, "quorum", c.QuorumSize())
 
 		// We received quorum of ROUND-CHANGE for current round and we are proposer
-
-		// If we have received a quorum of PREPARE message
-		// then we propose the same block proposal again if not we
-		// propose the block proposal that we generated
-		//
-		// If we have received a quorum of PREPARE messages with hadBlockProposal=false,
-		// propose the same block again. If hadBlockProposal=true, propose the block that we generated
-		_, proposal := c.highestPrepared(currentRound)
-		if proposal == nil || c.backend.HasBadProposal(proposal.Hash()) {
-			if c.current != nil && c.current.pendingRequest != nil {
-				proposal = c.current.pendingRequest.Proposal
-			} else {
-				log.Warn("round change returns an error: no proposal as pending request is nil")
-				return errors.New("no proposal as pending request is nil")
-			}
+		if err := c.proposeWithRoundChangeQuorum(); err != nil {
+			return err
 		}
-
-		// Prepare justification for ROUND-CHANGE messages
-		roundChangeMessages := c.roundChangeSet.roundChanges[currentRound.Uint64()]
-		rcSignedPayloads := make([]*qbfttypes.SignedRoundChangePayload, 0)
-		for _, m := range roundChangeMessages.Values() {
-			rcMsg := m.(*qbfttypes.RoundChange)
-			rcSignedPayloads = append(rcSignedPayloads, &rcMsg.SignedRoundChangePayload)
-		}
-
-		prepareMessages := c.roundChangeSet.prepareMessages[currentRound.Uint64()]
-		if err := isJustified(c.current.Sequence(), currentRound, proposal, rcSignedPayloads, prepareMessages, c.QuorumSize(), c.valSet); err != nil {
-			logger.Error("IBFT: invalid ROUND-CHANGE message justification", "err", err)
-			return nil
-		}
-
-		r := &Request{
-			Proposal:        proposal,
-			RCMessages:      roundChangeMessages,
-			PrepareMessages: prepareMessages,
-		}
-		c.sendPreprepareMsg(r)
 	} else {
 		logger.Trace("IBFT: accepted ROUND-CHANGE messages")
 	}
@@ -238,6 +204,64 @@ func (c *core) handleRoundChange(roundChange *qbfttypes.RoundChange) error {
 	if currentRoundMessages >= c.QuorumSize() {
 		c.cleanLogger.Info("[Consensus]: <- Received quorum of ROUND-CHANGE messages", "count", currentRoundMessages, "quorum", c.QuorumSize())
 	}
+	return nil
+}
+
+// proposeWithRoundChangeQuorum sends our PRE-PREPARE for a round after the
+// first, once we're its proposer and hold a quorum of ROUND-CHANGEs for it.
+// Everyone rejects a PRE-PREPARE in those rounds unless that quorum comes
+// with it (see isJustified), so this is the only place one is sent from.
+//
+// The quorum and our block can turn up in either order, so this runs both
+// when a ROUND-CHANGE completes the quorum and when the miner hands us a
+// block. Whichever comes second sends the proposal. If we've already
+// proposed in this round, or are still short of a quorum, it does nothing.
+func (c *core) proposeWithRoundChangeQuorum() error {
+	logger := c.currentLogger(true, nil)
+	currentRound := c.currentView().Round
+	if currentRound.Sign() == 0 || !c.isProposer() || c.current.preprepareSent.Cmp(currentRound) >= 0 {
+		return nil
+	}
+	if c.roundChangeSet.getRCMessagesForGivenRound(currentRound) < c.QuorumSize() {
+		return nil
+	}
+
+	// If we have received a quorum of PREPARE message
+	// then we propose the same block proposal again if not we
+	// propose the block proposal that we generated
+	//
+	// If we have received a quorum of PREPARE messages with hadBlockProposal=false,
+	// propose the same block again. If hadBlockProposal=true, propose the block that we generated
+	_, proposal := c.highestPrepared(currentRound)
+	if proposal == nil || c.backend.HasBadProposal(proposal.Hash()) {
+		if c.current != nil && c.current.pendingRequest != nil {
+			proposal = c.current.pendingRequest.Proposal
+		} else {
+			log.Warn("round change returns an error: no proposal as pending request is nil")
+			return errors.New("no proposal as pending request is nil")
+		}
+	}
+
+	// Prepare justification for ROUND-CHANGE messages
+	roundChangeMessages := c.roundChangeSet.roundChanges[currentRound.Uint64()]
+	rcSignedPayloads := make([]*qbfttypes.SignedRoundChangePayload, 0)
+	for _, m := range roundChangeMessages.Values() {
+		rcMsg := m.(*qbfttypes.RoundChange)
+		rcSignedPayloads = append(rcSignedPayloads, &rcMsg.SignedRoundChangePayload)
+	}
+
+	prepareMessages := c.roundChangeSet.prepareMessages[currentRound.Uint64()]
+	if err := isJustified(c.current.Sequence(), currentRound, proposal, rcSignedPayloads, prepareMessages, c.QuorumSize(), c.valSet); err != nil {
+		logger.Error("IBFT: invalid ROUND-CHANGE message justification", "err", err)
+		return nil
+	}
+
+	r := &Request{
+		Proposal:        proposal,
+		RCMessages:      roundChangeMessages,
+		PrepareMessages: prepareMessages,
+	}
+	c.sendPreprepareMsg(r)
 	return nil
 }
 

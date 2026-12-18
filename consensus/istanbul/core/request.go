@@ -26,6 +26,9 @@ import (
 // It
 // - validates block proposal is not empty and number correspond to the current sequence
 // - creates and send PRE-PREPARE message to other validators
+//
+// After the first round it only proposes once the ROUND-CHANGE quorum for the
+// round is in, see proposeWithRoundChangeQuorum.
 func (c *core) handleRequest(request *Request) error {
 	logger := c.currentLogger(true, nil)
 
@@ -40,8 +43,18 @@ func (c *core) handleRequest(request *Request) error {
 
 	c.current.pendingRequest = request
 	if c.state == StateAcceptRequest {
-		// Send PRE-PREPARE message to other validators
-		c.sendPreprepareMsg(request)
+		if c.current.Round().Sign() == 0 {
+			// Send PRE-PREPARE message to other validators
+			c.sendPreprepareMsg(request)
+		} else {
+			// After the first round the block alone isn't enough: the
+			// PRE-PREPARE has to carry the quorum of ROUND-CHANGEs for this
+			// round. The block is kept above for when that quorum is in, and
+			// if it already is, we propose now.
+			if err := c.proposeWithRoundChangeQuorum(); err != nil {
+				logger.Warn("[Consensus]: Failed to propose with ROUND-CHANGE quorum", "err", err)
+			}
+		}
 	}
 
 	return nil

@@ -43,8 +43,18 @@ func (c *core) sendPreprepareMsg(request *Request) {
 
 	// If I'm the proposer and I have the same sequence with the proposal
 	if c.current.Sequence().Cmp(request.Proposal.Number()) == 0 && c.isProposer() {
-		// Creates PRE-PREPARE message
 		curView := c.currentView()
+
+		// After the first round a PRE-PREPARE is only accepted with the
+		// quorum of ROUND-CHANGEs for its round attached, so one without them
+		// is rejected by everyone. Sending it anyway would also mark the round
+		// as proposed, and the real one would never go out.
+		if curView.Round.Sign() > 0 && (request.RCMessages == nil || request.RCMessages.Size() < c.QuorumSize()) {
+			logger.Warn("[Consensus]: Not proposing without ROUND-CHANGE justification", "round", curView.Round)
+			return
+		}
+
+		// Creates PRE-PREPARE message
 		preprepare := qbfttypes.NewPreprepare(curView.Sequence, curView.Round, request.Proposal)
 		preprepare.SetSource(c.Address())
 
