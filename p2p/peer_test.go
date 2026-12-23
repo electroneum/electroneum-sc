@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"net"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -181,6 +182,54 @@ func TestPeerPing(t *testing.T) {
 
 // This test checks that a disconnect message sent by a peer is returned
 // as the error from Peer.run.
+// Tests that a peer which sends pings but never reads the pongs cannot make the
+// node start an unbounded number of goroutines.
+func TestPeerPingFlood(t *testing.T) {
+	const pings = 2000
+
+	closer, rw, _, _ := testPeer(nil)
+	defer closer()
+
+	before := runtime.NumGoroutine()
+	go func() {
+		for i := 0; i < pings; i++ {
+			if err := SendItems(rw, pingMsg); err != nil {
+				return
+			}
+		}
+	}()
+
+	// The flood is absorbed within milliseconds when nothing pushes back on it.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if grown := runtime.NumGoroutine() - before; grown > 50 {
+			t.Fatalf("ping flood started %d goroutines", grown)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Tests that every ping is answered when they arrive faster than one at a time.
+func TestPeerPingBurst(t *testing.T) {
+	const pings = 100
+
+	closer, rw, _, _ := testPeer(nil)
+	defer closer()
+
+	go func() {
+		for i := 0; i < pings; i++ {
+			if err := SendItems(rw, pingMsg); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < pings; i++ {
+		if err := ExpectMsg(rw, pongMsg, nil); err != nil {
+			t.Fatalf("pong %d: %v", i, err)
+		}
+	}
+}
+
 func TestPeerDisconnect(t *testing.T) {
 	closer, rw, _, disc := testPeer(nil)
 	defer closer()
